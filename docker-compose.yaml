@@ -1,0 +1,242 @@
+x-app-build: &app_build
+  context: .
+  dockerfile: Dockerfile
+
+services:
+  # PostgreSQL Database
+  db:
+    image: postgres:16.0
+    restart: always
+
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+      DB_PORT: ${DB_PORT}
+
+    command: [ "postgres", "-p", "${DB_PORT}" ]
+
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -p $${DB_PORT}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+    volumes:
+      - db-data:/var/lib/postgresql/data
+
+    networks:
+      - app
+  # Redis (Cache + Celery Backend)
+  redis:
+    image: redis:7-alpine
+    container_name: production_control_redis
+    command: [ "redis-server", "--port", "${REDIS_PORT}" ]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "-p", "${REDIS_PORT}", "ping" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app
+  # MinIO (S3-compatible Object Storage)
+  minio:
+    image: pgsty/minio:latest
+    container_name: production_control_minio
+    restart: always
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: server /data --address ":${MINIO_PORT}" --console-address ":9001"
+    ports:
+      - "${MINIO_PORT}:${MINIO_PORT}"
+      - "9001:9001"
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:${MINIO_PORT}/minio/health/live" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+    volumes:
+      - minio_data:/data
+    networks:
+      - app
+
+  # RabbitMQ Message Broker
+  rabbitmq:
+    image: rabbitmq:4.0-management-alpine
+    container_name: production_control_rabbitmq
+    ports:
+      - "5672:5672"   # AMQP
+      - "15672:15672" # Management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "ping" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - app
+  # Celery Worker
+  celery_worker:
+    image: backand
+    build: *app_build
+    container_name: production_control_worker
+    depends_on:
+      - db
+      - redis
+      - rabbitmq
+      - minio
+    env_file:
+      - .env
+    environment:
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      DB_PORT: ${DB_PORT}
+      PORT: ${PORT}
+      DEBUG: ${DEBUG}
+      DB_HOST: db
+      ENVIRONMENT: ${ENVIRONMENT}
+      REDIS_URL: redis://redis:${REDIS_PORT}/0
+      MINIO_ENDPOINT: minio:${MINIO_PORT}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_SECURE: ${MINIO_SECURE}
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:${REDIS_PORT}/1
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - ./src:/app/src
+    command: celery -A src.celery_app worker --loglevel=info --concurrency=4
+    networks:
+      - app
+  # Celery Beat (Periodic Tasks Scheduler)
+  celery_beat:
+    image: backand
+    build: *app_build
+    container_name: production_control_beat
+    depends_on:
+      - redis
+      - rabbitmq
+    environment:
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      DB_PORT: ${DB_PORT}
+      PORT: ${PORT}
+      DEBUG: ${DEBUG}
+      DB_HOST: db
+      ENVIRONMENT: ${ENVIRONMENT}
+      REDIS_URL: redis://redis:${REDIS_PORT}/0
+      MINIO_ENDPOINT: minio:${MINIO_PORT}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_SECURE: ${MINIO_SECURE}
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:${REDIS_PORT}/1
+    volumes:
+      - ./src:/app/src
+    command: celery -A src.celery_app beat --loglevel=info
+    networks:
+      - app
+  # Flower (Celery Monitoring)
+  flower:
+    image: backand
+    build: *app_build
+    container_name: production_control_flower
+    ports:
+      - "${FLOWER_PORT}:${FLOWER_PORT}"
+    depends_on:
+      - celery_worker
+      - redis
+      - rabbitmq
+    environment:
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      DB_PORT: ${DB_PORT}
+      PORT: ${PORT}
+      DEBUG: ${DEBUG}
+      DB_HOST: db
+      ENVIRONMENT: ${ENVIRONMENT}
+      REDIS_URL: redis://redis:${REDIS_PORT}/0
+      MINIO_ENDPOINT: minio:${MINIO_PORT}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_SECURE: ${MINIO_SECURE}
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:${REDIS_PORT}/1
+    command: celery -A src.celery_app flower --port=${FLOWER_PORT}
+    networks:
+      - app
+  # FastAPI Application
+  api:
+    image: backand
+    build: *app_build
+    container_name: production_control_api
+    env_file:
+      - .env
+    environment:
+      UVICORN_RELOAD: ""
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      DB_PORT: ${DB_PORT}
+      PORT: ${PORT}
+      DEBUG: ${DEBUG}
+      DB_HOST: db
+      ENVIRONMENT: ${ENVIRONMENT}
+      REDIS_URL: redis://redis:${REDIS_PORT}/0
+      MINIO_ENDPOINT: minio:${MINIO_PORT}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_SECURE: ${MINIO_SECURE}
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:${REDIS_PORT}/1
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['PORT'] + '/api/v1/health/', timeout=5)",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    ports:
+      - "80:${PORT}"
+    networks:
+      - app
+
+volumes:
+  db-data:
+    driver: local
+  redis_data:
+    driver: local
+  minio_data:
+    driver: local
+  rabbitmq_data:
+    driver: local
+
+networks:
+  app:
