@@ -1,0 +1,14 @@
+services:
+  api:
+    environment:
+      UVICORN_RELOAD: ${UVICORN_RELOAD}
+    volumes:
+      - ./src:/app/src
+      - ./alembic:/app/alembic
+
+  db:
+    ports:
+      - "${DB_PORT}:${DB_PORT}"
+  redis:
+    ports:
+      - "${REDIS_PORT}:${REDIS_PORT}"
